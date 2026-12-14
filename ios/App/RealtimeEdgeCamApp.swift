@@ -25,7 +25,12 @@ struct DashboardView: View {
     @StateObject private var model = DashboardModel()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var typeSize
     private let clock = Timer.publish(every: 0.17, on: .main, in: .common).autoconnect()
+    private let scoreHelp = "エッジ（輪郭）が少ないほど高い値。距離や安全性を示すものではありません。"
+
+    private var expandedLayout: Bool { typeSize >= .xxxLarge }
+    private var visualHeight: CGFloat { expandedLayout ? 200 : 138 }
 
     var body: some View {
         ScrollView {
@@ -37,10 +42,7 @@ struct DashboardView: View {
                 decisionStrip
                 decisionGuide
                 framePanels
-                Text("破線：輪郭密度を測る範囲。前方の判定には中央3列を使用します。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("frameGuide")
+                if !expandedLayout { frameGuide }
                 steering
                 recentEvents
                 Label("端末内処理 · 外部送信なし · 実機制御なし", systemImage: "lock.shield")
@@ -69,11 +71,16 @@ struct DashboardView: View {
                 .background(panel, in: RoundedRectangle(cornerRadius: 13))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text("RealtimeEdgeCam").font(.title2.bold())
+                Text("RealtimeEdgeCam")
+                    .font(.title2.bold())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
                 Text("A-1  /  ROBOT BRAIN")
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                    .tracking(2)
+                    .tracking(typeSize.isAccessibilitySize ? 0 : 2)
                     .foregroundStyle(signal)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
             }
         }
         .accessibilityElement(children: .combine)
@@ -81,12 +88,13 @@ struct DashboardView: View {
     }
 
     private var sourceControls: some View {
-        HStack(spacing: 8) {
+        adaptiveRow(stacked: typeSize.isAccessibilitySize, spacing: 8) {
             Button { model.chooseDemo() } label: {
                 Label("デモ", systemImage: "square.stack.3d.up")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(InputButton(selected: !model.isCamera))
+            .accessibilityIdentifier("demoSource")
             .accessibilityAddTraits(!model.isCamera ? .isSelected : [])
             Button { Task { await model.chooseCamera() } } label: {
                 Label("カメラ", systemImage: "camera")
@@ -136,9 +144,11 @@ struct DashboardView: View {
     }
 
     private var sceneControls: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let columnCount = typeSize.isAccessibilitySize ? 1 : expandedLayout ? 2 : 4
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 5), count: columnCount)
+        return VStack(alignment: .leading, spacing: 4) {
             panelTitle("デモシナリオ")
-            HStack(spacing: 5) {
+            LazyVGrid(columns: columns, spacing: 5) {
                 ForEach(DemoScene.allCases) { scene in
                     Button {
                         model.scene = scene
@@ -155,12 +165,14 @@ struct DashboardView: View {
     }
 
     private var decisionStrip: some View {
-        HStack(alignment: .top, spacing: 8) {
-            readout("反射状態", model.reflex.title, id: "reflexJapanese", color: model.reflex.tint,
-                    stateCode: model.reflex.rawValue)
-            readout("判断", model.decision.title, id: "decision", color: .white)
-            readout("前方の輪郭スコア", model.perception.map { "\(Int($0.clearance.rounded())) / 100" } ?? "—",
-                    id: "clearance", color: .white)
+        let score = model.perception.map { Int($0.clearance.rounded()) }
+        return adaptiveRow(stacked: expandedLayout, spacing: 8) {
+            readout("反射状態", model.reflex.title, id: "reflex", color: model.reflex.tint,
+                    spokenValue: "\(model.reflex.title) (\(model.reflex.rawValue))", stateCode: model.reflex.rawValue)
+            readout("判断", model.decision.title, id: "decision", color: .white,
+                    spokenValue: "\(model.decision.title)。\(model.decisionReason.rawValue)")
+            readout("前方の輪郭スコア", score.map { "\($0) / 100" } ?? "—", id: "clearance", color: .white,
+                    spokenValue: (score.map { "100点中\($0)点。" } ?? "入力なし。") + scoreHelp)
         }
     }
 
@@ -170,7 +182,7 @@ struct DashboardView: View {
             Text(model.decisionReason.rawValue)
                 .font(.caption)
                 .accessibilityIdentifier("decisionReason")
-            Text("エッジ（輪郭）が少ないほど高い値。距離や安全性を示すものではありません。")
+            Text(scoreHelp)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("scoreGuide")
@@ -181,7 +193,7 @@ struct DashboardView: View {
     }
 
     private var framePanels: some View {
-        HStack(alignment: .top, spacing: 8) {
+        adaptiveRow(stacked: expandedLayout, spacing: 8) {
             VStack(alignment: .leading, spacing: 7) {
                 frameHeading("エッジ画像", model.isCamera ? "入力: カメラ" : "入力: デモ映像（合成）",
                              identifier: "frameSource")
@@ -204,8 +216,9 @@ struct DashboardView: View {
                     }
                     .accessibilityHidden(true)
                 }
-                .frame(height: 138)
+                .frame(height: visualHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+                if expandedLayout { frameGuide }
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -214,15 +227,33 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 7) {
                 frameHeading("仮想ロボット", "直進時は上向きに復帰", identifier: "mapMode")
                 RobotMap(robot: model.simulation, color: model.reflex.tint)
-                    .frame(height: 138)
-                    .accessibilityLabel("仮想ロボットの軌跡")
-                    .accessibilityValue("\(model.simulation.trail.count) 点")
+                    .frame(height: visualHeight)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("仮想ロボットの位置と向き")
+                    .accessibilityValue(robotSummary)
                     .accessibilityIdentifier("robotMap")
             }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(panel, in: RoundedRectangle(cornerRadius: 12))
         }
+    }
+
+    private var frameGuide: some View {
+        Text("破線：輪郭密度を測る範囲。前方の判定には中央3列を使用します。")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("frameGuide")
+    }
+
+    private var robotSummary: String {
+        let robot = model.simulation
+        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(2))
+        let x = Double(robot.position.x).formatted(format)
+        let y = Double(robot.position.y).formatted(format)
+        let angle = Int((robot.heading * 180 / .pi).rounded())
+        let heading = angle == 0 ? "上向き" : "上から\(angle < 0 ? "左" : "右")に\(abs(angle))度"
+        return "仮想座標 X \(x)、Y \(y)。向きは\(heading)。軌跡 \(robot.trail.count) 点。"
     }
 
     private func frameHeading(_ title: String, _ detail: String, identifier: String) -> some View {
@@ -249,8 +280,6 @@ struct DashboardView: View {
                                 .frame(height: model.perception == nil ? 0 : max(2, 31 * value))
                         }
                         .frame(height: 31)
-                        .accessibilityLabel("列 \(index + 1)")
-                        .accessibilityValue(model.perception == nil ? "入力なし" : "\(Int(value * 100))%")
                 }
             }
             HStack {
@@ -265,6 +294,18 @@ struct DashboardView: View {
         }
         .padding(10)
         .background(panel, in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("ステアリング、9分割の輪郭密度")
+        .accessibilityValue(steeringSummary)
+        .accessibilityIdentifier("steeringSummary")
+    }
+
+    private var steeringSummary: String {
+        guard let columns = model.perception?.columns else { return "入力なし" }
+        return [("左", 0..<3), ("中央", 3..<6), ("右", 6..<9)].map { area, range in
+            let density = columns[range].reduce(0, +) / Double(range.count)
+            return "\(area) \(Int((density * 100).rounded())) パーセント"
+        }.joined(separator: "、")
     }
 
     private func panelTitle(_ text: String) -> some View {
@@ -277,24 +318,33 @@ struct DashboardView: View {
     private var recentEvents: some View {
         VStack(alignment: .leading, spacing: 8) {
             panelTitle("直近の反射イベント")
+                .accessibilityIdentifier("reflexHistory")
             if model.reflexEvents.isEmpty {
                 Text("反射状態が変わると、ここに表示されます。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             ForEach(model.reflexEvents.reversed()) { event in
-                HStack(alignment: .top, spacing: 9) {
-                    Text(eventTimeFormatter.string(from: event.timestamp))
+                let time = eventTimeFormatter.string(from: event.timestamp)
+                let state = "\(event.reflex.title) (\(event.reflex.rawValue))"
+                adaptiveRow(stacked: expandedLayout, spacing: expandedLayout ? 3 : 9) {
+                    Text(time)
                         .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("\(event.reflex.title) (\(event.reflex.rawValue))")
+                        Text(state)
                             .font(.system(.caption, design: .monospaced).bold())
                             .foregroundStyle(event.reflex.tint)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
                         Text(event.reason.label).font(.caption)
                     }
                 }
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(time)、\(state)")
+                .accessibilityValue(event.reason.label)
                 .accessibilityIdentifier("reflexEvent-\(event.reflex.rawValue)")
             }
         }
@@ -303,7 +353,15 @@ struct DashboardView: View {
         .background(panel, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func readout(_ title: String, _ value: String, id: String, color: Color,
+    private func adaptiveRow<Content: View>(stacked: Bool, spacing: CGFloat,
+                                             @ViewBuilder content: () -> Content) -> some View {
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: spacing))
+        return layout { content() }
+    }
+
+    private func readout(_ title: String, _ value: String, id: String, color: Color, spokenValue: String,
                          stateCode: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption2).foregroundStyle(.secondary)
@@ -312,17 +370,21 @@ struct DashboardView: View {
                 .foregroundStyle(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .accessibilityIdentifier(id)
             if let stateCode {
                 Text(stateCode)
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(color)
-                    .accessibilityIdentifier("reflex")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, minHeight: 75, alignment: .topLeading)
         .background(panel, in: RoundedRectangle(cornerRadius: 12))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(spokenValue)
+        .accessibilityIdentifier(id)
     }
 }
 
@@ -332,6 +394,8 @@ private struct InputButton: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.65)
             .foregroundStyle(selected ? ink : .white)
             .frame(minHeight: 44)
             .background(selected ? signal : panel, in: RoundedRectangle(cornerRadius: 9))
