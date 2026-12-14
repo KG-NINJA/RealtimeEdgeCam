@@ -266,6 +266,9 @@ struct DashboardView: View {
         }
     }
 
+    private let mediumDensityThreshold = 0.35
+    private let highDensityThreshold = 0.65
+
     private var steering: some View {
         VStack(alignment: .leading, spacing: 6) {
             panelTitle("ステアリング · 9分割エッジ密度")
@@ -276,7 +279,8 @@ struct DashboardView: View {
                         .fill(ink)
                         .overlay(alignment: .bottom) {
                             RoundedRectangle(cornerRadius: 3)
-                                .fill(value >= 0.65 ? Color.red : value >= 0.35 ? .yellow : signal)
+                                .fill(value >= highDensityThreshold ? Color.red :
+                                      value >= mediumDensityThreshold ? .yellow : signal)
                                 .frame(height: model.perception == nil ? 0 : max(2, 31 * value))
                         }
                         .frame(height: 31)
@@ -302,10 +306,16 @@ struct DashboardView: View {
 
     private var steeringSummary: String {
         guard let columns = model.perception?.columns else { return "入力なし" }
-        return [("左", 0..<3), ("中央", 3..<6), ("右", 6..<9)].map { area, range in
+        let averages = [("左", 0..<3), ("中央", 3..<6), ("右", 6..<9)].map { area, range in
             let density = columns[range].reduce(0, +) / Double(range.count)
             return "\(area) \(Int((density * 100).rounded())) パーセント"
         }.joined(separator: "、")
+        let details = columns.enumerated().map { index, density in
+            let level = density >= highDensityThreshold ? "（高密度）" :
+                density >= mediumDensityThreshold ? "（中密度）" : ""
+            return "列\(index + 1) \(Int((density * 100).rounded())) パーセント\(level)"
+        }.joined(separator: "、")
+        return "\(averages)。左から、\(details)"
     }
 
     private func panelTitle(_ text: String) -> some View {

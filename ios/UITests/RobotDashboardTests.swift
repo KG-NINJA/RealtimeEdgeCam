@@ -126,6 +126,11 @@ final class RobotDashboardTests: XCTestCase {
         assertValue("向きは上から右に45度", in: app, id: "robotMap")
         reveal(element("steeringSummary", in: app), in: app)
         assertValue("中央", in: app, id: "steeringSummary")
+        XCTAssertEqual(element("steeringSummary", in: app).value as? String,
+                       "左 37 パーセント、中央 47 パーセント、右 21 パーセント。左から、" +
+                       "列1 16 パーセント、列2 54 パーセント（中密度）、列3 42 パーセント（中密度）、" +
+                       "列4 42 パーセント（中密度）、列5 42 パーセント（中密度）、列6 56 パーセント（中密度）、" +
+                       "列7 0 パーセント、列8 63 パーセント（中密度）、列9 0 パーセント")
         reveal(element("reflexHistory", in: app), in: app)
     }
 
