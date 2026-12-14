@@ -3,32 +3,61 @@ import CoreImage
 import Foundation
 
 final class CameraInput: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    enum Failure {
+        case failed, interrupted
+    }
+
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "RealtimeEdgeCam.camera")
     private let context = CIContext(options: [.cacheIntermediates: false])
     private let lock = NSLock()
     private var latest: (GrayFrame, TimeInterval)?
     private var lastSampleTime: TimeInterval = 0
+    private var observers: [NSObjectProtocol] = []
 
-    func start(onFailure: @escaping () -> Void) {
+    deinit {
+        removeObservers()
+    }
+
+    func start(simulateFailure: Bool, onFailure: @escaping @MainActor (Failure) -> Void) {
         queue.async {
             guard self.session.isRunning == false else { return }
+            self.removeObservers()
+            let center = NotificationCenter.default
+            self.observers = [
+                (AVCaptureSession.runtimeErrorNotification, Failure.failed),
+                (AVCaptureSession.wasInterruptedNotification, Failure.interrupted)
+            ].map { name, failure in
+                center.addObserver(forName: name, object: self.session, queue: nil) { _ in
+                    DispatchQueue.main.async { onFailure(failure) }
+                }
+            }
+            if simulateFailure {
+                center.post(name: AVCaptureSession.runtimeErrorNotification, object: self.session)
+                return
+            }
             guard !self.session.inputs.isEmpty || self.configure() else {
-                DispatchQueue.main.async(execute: onFailure)
+                DispatchQueue.main.async { onFailure(.failed) }
                 return
             }
             self.session.startRunning()
-            if !self.session.isRunning { DispatchQueue.main.async(execute: onFailure) }
+            if !self.session.isRunning { DispatchQueue.main.async { onFailure(.failed) } }
         }
     }
 
     func stop() {
         queue.async {
-            self.session.stopRunning()
+            self.removeObservers()
+            if self.session.isRunning { self.session.stopRunning() }
             self.lock.lock()
             self.latest = nil
             self.lock.unlock()
         }
+    }
+
+    private func removeObservers() {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
     }
 
     func recentFrame() -> (GrayFrame, TimeInterval)? {

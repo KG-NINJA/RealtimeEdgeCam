@@ -30,36 +30,97 @@ enum Decision: Equatable {
     case forward, left, right, stop
 }
 
+enum DecisionReason: String {
+    case clear = "中央3列の輪郭が少なく、スコアが復帰閾値を超えたため前進。"
+    case holdingNormal = "スコアが切り替え範囲内のため、通常状態で前進を継続。"
+    case balanced = "左右の輪郭密度がほぼ同じため、注意状態で前進。"
+    case fewerEdgesOnLeft = "右側より左側の輪郭が少ないため左旋回。"
+    case fewerEdgesOnRight = "左側より右側の輪郭が少ないため右旋回。"
+    case denseCenter = "中央3列の輪郭が多く、スコアが停止閾値を下回ったため停止。"
+    case holdingHalt = "スコアが切り替え範囲内のため、停止を継続。"
+    case waiting = "映像入力を待っているため停止。"
+    case missingInput = "映像入力が途切れたため停止。"
+    case paused = "アプリが非アクティブになったため停止。"
+}
+
+struct ReflexEvent: Identifiable {
+    enum Reason: Equatable {
+        case belowThreshold(score: Double, threshold: Double)
+        case aboveThreshold(score: Double, threshold: Double)
+        case clearedStop(score: Double, threshold: Double)
+        case noInput, inputChanged, paused
+    }
+
+    let id = UUID()
+    let timestamp: Date
+    let reflex: Reflex
+    let reason: Reason
+}
+
 struct RobotBrain {
     let policy: ReflexPolicy
     private(set) var reflex: Reflex = .halt
+    private(set) var decisionReason: DecisionReason = .waiting
+    private(set) var events: [ReflexEvent] = []
 
-    mutating func update(_ perception: Perception) -> Decision {
+    mutating func update(_ perception: Perception, at timestamp: Date = .now) -> Decision {
         let thresholds = policy.thresholds
         let score = perception.clearance
         if score < thresholds.criticalStopScore {
-            reflex = .halt
+            transition(to: .halt, reason: .belowThreshold(score: score, threshold: thresholds.criticalStopScore),
+                       at: timestamp)
         } else if score < thresholds.slowdownScore {
-            reflex = .caution
+            let reason: ReflexEvent.Reason = reflex == .halt
+                ? .clearedStop(score: score, threshold: thresholds.criticalStopScore)
+                : .belowThreshold(score: score, threshold: thresholds.slowdownScore)
+            transition(to: .caution, reason: reason, at: timestamp)
         } else if score > thresholds.recoveryScore {
-            reflex = .normal
+            transition(to: .normal, reason: .aboveThreshold(score: score, threshold: thresholds.recoveryScore),
+                       at: timestamp)
         }
 
         switch reflex {
-        case .halt: return .stop
-        case .normal: return .forward
+        case .halt:
+            decisionReason = score < thresholds.criticalStopScore ? .denseCenter : .holdingHalt
+            return .stop
+        case .normal:
+            decisionReason = score > thresholds.recoveryScore ? .clear : .holdingNormal
+            return .forward
         case .caution:
             let left = perception.columns.prefix(3).reduce(0, +)
             let right = perception.columns.suffix(3).reduce(0, +)
-            if abs(left - right) < 0.05 { return .forward }
-            return left < right ? .left : .right
+            if abs(left - right) < 0.05 {
+                decisionReason = .balanced
+                return .forward
+            }
+            if left < right {
+                decisionReason = .fewerEdgesOnLeft
+                return .left
+            }
+            decisionReason = .fewerEdgesOnRight
+            return .right
         }
     }
 
-    mutating func loseInput() { reflex = .halt }
+    mutating func loseInput(reason: ReflexEvent.Reason = .noInput, at timestamp: Date = .now) {
+        switch reason {
+        case .inputChanged: decisionReason = .waiting
+        case .paused: decisionReason = .paused
+        default: decisionReason = .missingInput
+        }
+        transition(to: .halt, reason: reason, at: timestamp)
+    }
+
+    private mutating func transition(to next: Reflex, reason: ReflexEvent.Reason, at timestamp: Date) {
+        guard reflex != next else { return }
+        reflex = next
+        events.append(ReflexEvent(timestamp: timestamp, reflex: next, reason: reason))
+        if events.count > 8 { events.removeFirst() }
+    }
 }
 
 struct RobotSimulation {
+    static let trailCapacity = 25
     private(set) var position = CGPoint(x: 0.5, y: 0.55)
     private(set) var heading = 0.0
     private(set) var trail: [CGPoint] = []
@@ -68,19 +129,43 @@ struct RobotSimulation {
         guard reflex != .halt, decision != .stop, seconds > 0 else { return }
 
         let speed = reflex == .normal ? 0.14 : 0.06
-        let turn = decision == .left ? -1.8 : decision == .right ? 1.8 : 0
-        heading += turn * seconds
-        let next = CGPoint(
-            x: position.x + sin(heading) * speed * seconds,
-            y: position.y - cos(heading) * speed * seconds
-        )
-        if (0.08...0.92).contains(next.x), (0.08...0.92).contains(next.y) {
-            trail.append(position)
-            if trail.count > 25 { trail.removeFirst() }
-            position = next
-        } else {
-            position = CGPoint(x: 0.5, y: 0.55)
-            trail.removeAll()
+        let targetHeading: Double
+        switch decision {
+        case .left: targetHeading = -.pi / 4
+        case .right: targetHeading = .pi / 4
+        case .forward, .stop: targetHeading = 0
         }
+        let turnLimit = seconds * (decision == .forward ? 0.9 : 1.8)
+        heading += min(turnLimit, max(-turnLimit, targetHeading - heading))
+        let direction = Self.direction(at: heading)
+        trail.append(position)
+        if trail.count > Self.trailCapacity { trail.removeFirst() }
+        position = CGPoint(
+            x: position.x + direction.dx * speed * seconds,
+            y: position.y + direction.dy * speed * seconds
+        )
+    }
+
+    static func direction(at heading: Double) -> CGVector {
+        CGVector(dx: sin(heading), dy: -cos(heading))
+    }
+}
+
+struct RobotViewport {
+    let size: CGSize
+    let position: CGPoint
+
+    var scale: Double { min(size.width, size.height) }
+
+    func point(_ worldPoint: CGPoint) -> CGPoint {
+        CGPoint(
+            x: size.width * 0.5 + (worldPoint.x - position.x) * scale,
+            y: size.height * 0.55 + (worldPoint.y - position.y) * scale
+        )
+    }
+
+    func headingVector(_ heading: Double, length: Double) -> CGVector {
+        let direction = RobotSimulation.direction(at: heading)
+        return CGVector(dx: direction.dx * length * scale, dy: direction.dy * length * scale)
     }
 }

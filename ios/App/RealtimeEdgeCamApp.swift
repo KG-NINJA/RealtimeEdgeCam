@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct RealtimeEdgeCamApp: App {
@@ -13,10 +14,17 @@ struct RealtimeEdgeCamApp: App {
 private let panel = Color(red: 0.07, green: 0.12, blue: 0.18)
 private let ink = Color(red: 0.04, green: 0.07, blue: 0.11)
 private let signal = Color(red: 0.31, green: 0.93, blue: 0.78)
+private let eventTimeFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "HH:mm:ss.SSS"
+    return formatter
+}()
 
 struct DashboardView: View {
     @StateObject private var model = DashboardModel()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     private let clock = Timer.publish(every: 0.17, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -24,13 +32,17 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 12) {
                 header
                 sourceControls
-                if let notice = model.notice {
-                    Text(notice).font(.caption).foregroundStyle(.yellow)
-                }
+                cameraStatus
                 if !model.isCamera { sceneControls }
                 decisionStrip
+                decisionGuide
                 framePanels
+                Text("破線：輪郭密度を測る範囲。前方の判定には中央3列を使用します。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("frameGuide")
                 steering
+                recentEvents
                 Label("端末内処理 · 外部送信なし · 実機制御なし", systemImage: "lock.shield")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -81,9 +93,45 @@ struct DashboardView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(InputButton(selected: model.isCamera))
-            .disabled(!model.cameraAvailable)
-            .opacity(model.cameraAvailable ? 1 : 0.45)
+            .disabled(model.cameraUnavailableReason != nil)
+            .opacity(model.cameraUnavailableReason == nil ? 1 : 0.45)
+            .accessibilityIdentifier("cameraSource")
             .accessibilityAddTraits(model.isCamera ? .isSelected : [])
+        }
+    }
+
+    @ViewBuilder
+    private var cameraStatus: some View {
+        if let reason = model.cameraUnavailableReason {
+            Label(reason, systemImage: "info.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("cameraUnavailable")
+        } else if let issue = model.cameraIssue {
+            VStack(alignment: .leading, spacing: 4) {
+                Label(issue.message, systemImage: "exclamationmark.triangle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.yellow)
+                    .accessibilityIdentifier("cameraIssue")
+                Text("デモ映像（合成）で動作中")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if issue.needsSettings {
+                    Button("設定を開く") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+                    }
+                    .accessibilityIdentifier("cameraSettings")
+                    .frame(minHeight: 44, alignment: .leading)
+                } else {
+                    Button("カメラを再試行") { Task { await model.chooseCamera() } }
+                        .accessibilityIdentifier("cameraRetry")
+                        .frame(minHeight: 44, alignment: .leading)
+                }
+            }
+            .tint(signal)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(panel, in: RoundedRectangle(cornerRadius: 12))
         }
     }
 
@@ -108,17 +156,35 @@ struct DashboardView: View {
 
     private var decisionStrip: some View {
         HStack(alignment: .top, spacing: 8) {
-            readout("反射状態", model.reflex.rawValue, id: "reflex", color: model.reflex.tint)
+            readout("反射状態", model.reflex.title, id: "reflexJapanese", color: model.reflex.tint,
+                    stateCode: model.reflex.rawValue)
             readout("判断", model.decision.title, id: "decision", color: .white)
-            readout("前方スコア", model.perception.map { String(Int($0.clearance.rounded())) } ?? "—",
+            readout("前方の輪郭スコア", model.perception.map { "\(Int($0.clearance.rounded())) / 100" } ?? "—",
                     id: "clearance", color: .white)
         }
+    }
+
+    private var decisionGuide: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            panelTitle("判断の理由")
+            Text(model.decisionReason.rawValue)
+                .font(.caption)
+                .accessibilityIdentifier("decisionReason")
+            Text("エッジ（輪郭）が少ないほど高い値。距離や安全性を示すものではありません。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("scoreGuide")
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(panel, in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var framePanels: some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 7) {
-                panelTitle("エッジ画像")
+                frameHeading("エッジ画像", model.isCamera ? "入力: カメラ" : "入力: デモ映像（合成）",
+                             identifier: "frameSource")
                 ZStack {
                     ink
                     if let image = model.perception?.edgeImage {
@@ -130,9 +196,10 @@ struct DashboardView: View {
                         Text("入力待ち").font(.caption).foregroundStyle(.secondary)
                     }
                     GeometryReader { proxy in
+                        let width = min(proxy.size.width, proxy.size.height * 0.75)
                         Rectangle()
                             .strokeBorder(signal.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                            .frame(width: proxy.size.height * 0.75, height: proxy.size.height * 0.2)
+                            .frame(width: width, height: width / 0.75 * 0.2)
                             .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
                     }
                     .accessibilityHidden(true)
@@ -145,7 +212,7 @@ struct DashboardView: View {
             .background(panel, in: RoundedRectangle(cornerRadius: 12))
 
             VStack(alignment: .leading, spacing: 7) {
-                panelTitle("仮想ロボット")
+                frameHeading("仮想ロボット", "直進時は上向きに復帰", identifier: "mapMode")
                 RobotMap(robot: model.simulation, color: model.reflex.tint)
                     .frame(height: 138)
                     .accessibilityLabel("仮想ロボットの軌跡")
@@ -155,6 +222,16 @@ struct DashboardView: View {
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(panel, in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func frameHeading(_ title: String, _ detail: String, identifier: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            panelTitle(title)
+            Text(detail)
+                .font(.caption2)
+                .foregroundStyle(signal)
+                .accessibilityIdentifier(identifier)
         }
     }
 
@@ -197,16 +274,54 @@ struct DashboardView: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func readout(_ title: String, _ value: String, id: String, color: Color) -> some View {
+    private var recentEvents: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            panelTitle("直近の反射イベント")
+            if model.reflexEvents.isEmpty {
+                Text("反射状態が変わると、ここに表示されます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(model.reflexEvents.reversed()) { event in
+                HStack(alignment: .top, spacing: 9) {
+                    Text(eventTimeFormatter.string(from: event.timestamp))
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(event.reflex.title) (\(event.reflex.rawValue))")
+                            .font(.system(.caption, design: .monospaced).bold())
+                            .foregroundStyle(event.reflex.tint)
+                        Text(event.reason.label).font(.caption)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("reflexEvent-\(event.reflex.rawValue)")
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(panel, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func readout(_ title: String, _ value: String, id: String, color: Color,
+                         stateCode: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.caption2).foregroundStyle(.secondary)
             Text(value)
                 .font(.system(.headline, design: .monospaced))
                 .foregroundStyle(color)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .accessibilityIdentifier(id)
+            if let stateCode {
+                Text(stateCode)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(color)
+                    .accessibilityIdentifier("reflex")
+            }
         }
         .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: 75, alignment: .topLeading)
         .background(panel, in: RoundedRectangle(cornerRadius: 12))
     }
 }
@@ -230,23 +345,30 @@ private struct RobotMap: View {
 
     var body: some View {
         Canvas { context, size in
+            let viewport = RobotViewport(size: size, position: robot.position)
+            guard viewport.scale > 0 else { return }
+            let gridStep = viewport.scale * 0.1
+            let origin = viewport.point(.zero)
+            func firstGridLine(_ offset: Double) -> Double {
+                let offset = offset.truncatingRemainder(dividingBy: gridStep)
+                return offset < 0 ? offset + gridStep : offset
+            }
             var grid = Path()
-            for fraction in stride(from: 0.1, to: 1.0, by: 0.1) {
-                grid.move(to: .init(x: size.width * fraction, y: 0))
-                grid.addLine(to: .init(x: size.width * fraction, y: size.height))
-                grid.move(to: .init(x: 0, y: size.height * fraction))
-                grid.addLine(to: .init(x: size.width, y: size.height * fraction))
+            for x in stride(from: firstGridLine(origin.x), through: size.width, by: gridStep) {
+                grid.move(to: .init(x: x, y: 0))
+                grid.addLine(to: .init(x: x, y: size.height))
+            }
+            for y in stride(from: firstGridLine(origin.y), through: size.height, by: gridStep) {
+                grid.move(to: .init(x: 0, y: y))
+                grid.addLine(to: .init(x: size.width, y: y))
             }
             context.stroke(grid, with: .color(panel), lineWidth: 1)
 
-            func point(_ p: CGPoint) -> CGPoint {
-                CGPoint(x: p.x * size.width, y: p.y * size.height)
-            }
-            let center = point(robot.position)
+            let center = viewport.point(robot.position)
             if let first = robot.trail.first {
                 var trail = Path()
-                trail.move(to: point(first))
-                for p in robot.trail.dropFirst() { trail.addLine(to: point(p)) }
+                trail.move(to: viewport.point(first))
+                for p in robot.trail.dropFirst() { trail.addLine(to: viewport.point(p)) }
                 trail.addLine(to: center)
                 context.stroke(trail, with: .color(signal.opacity(0.55)), lineWidth: 2)
             }
@@ -255,10 +377,8 @@ private struct RobotMap: View {
             context.stroke(Path(ellipseIn: ring), with: .color(color.opacity(0.7)), lineWidth: 1)
 
             func vertex(_ angle: Double, _ radius: Double) -> CGPoint {
-                CGPoint(
-                    x: center.x + sin(robot.heading + angle) * radius,
-                    y: center.y - cos(robot.heading + angle) * radius
-                )
+                let vector = viewport.headingVector(robot.heading + angle, length: radius / viewport.scale)
+                return CGPoint(x: center.x + vector.dx, y: center.y + vector.dy)
             }
             var arrow = Path()
             arrow.move(to: vertex(0, 9))
@@ -270,6 +390,26 @@ private struct RobotMap: View {
         }
         .background(ink, in: RoundedRectangle(cornerRadius: 8))
         .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private extension ReflexEvent.Reason {
+    var label: String {
+        switch self {
+        case let .belowThreshold(score, threshold):
+            return "前方スコア \(format(score))：閾値 \(format(threshold)) 未満"
+        case let .aboveThreshold(score, threshold):
+            return "前方スコア \(format(score))：復帰閾値 \(format(threshold)) を超過"
+        case let .clearedStop(score, threshold):
+            return "前方スコア \(format(score))：停止閾値 \(format(threshold)) 以上、注意して再開"
+        case .noInput: return "カメラ入力が途切れました"
+        case .inputChanged: return "入力の切り替え中"
+        case .paused: return "アプリが非アクティブになりました"
+        }
+    }
+
+    private func format(_ value: Double) -> String {
+        value.formatted(.number.precision(.fractionLength(0...1)))
     }
 }
 
@@ -285,6 +425,14 @@ private extension DemoScene {
 }
 
 private extension Reflex {
+    var title: String {
+        switch self {
+        case .normal: return "通常"
+        case .caution: return "注意"
+        case .halt: return "停止"
+        }
+    }
+
     var tint: Color {
         switch self {
         case .normal: return signal
